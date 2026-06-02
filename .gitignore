@@ -1,0 +1,12 @@
+*.csv
+*.edf
+*.hdf5
+*.fif
+*.txt
+*.jpg
+*.pt
+*.npz
+arthur/
+data_test/
+cache/
+*.md
