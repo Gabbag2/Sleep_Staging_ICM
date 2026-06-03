@@ -1,0 +1,106 @@
+# Cebra cohort (C1/HI/N1) pipeline config.
+# - key = value, parsed with ast.literal_eval (True/False/0.3/None/(3, 6, 9) work)
+# - `channels` is comma-split into a list of strings
+# - `n_jobs = auto` honours $SLURM_CPUS_PER_TASK, else -1
+# - data_dir / output_dir / cache_dir are resolved relative to this file
+#   when not absolute.
+
+seed = 42
+data_dir = C:\Users\gabri\Desktop\stage_sommeil\algo\sleep_fm\sleepfm-clinical\notebooks\data
+output_dir = ../outputs
+
+# Single EEG channel (central). The cohort EDFs use a 10-20 montage; add more
+# comma-separated to extend, e.g. channels = C3, C4, O1, A2, EOG G, EMG 1
+channels = F3, F4
+
+# Fallback when a requested channel is missing from a subject's EDF.
+# Format: missing: replacement, missing2: replacement2 (comma-separated).
+# Applied before zero-filling. C3 and C4 are contralateral central electrodes,
+# near-equivalent for sleep staging, so substituting one for the other is safe.
+fallback_channels = C3: C4, C4: C3, Fp1: Fp2, Fp2: Fp1, F3: F4, F4: F3
+
+# Preprocessing (changes here invalidate the cache automatically).
+bandpass_l_freq = 0.3
+bandpass_h_freq = 35.0
+resample_sfreq = 128.0
+epoch_seconds = 30.0
+
+# Two independent input streams (at least one True):
+#   use_raw      -> raw epoched EEG  (n_channels, samples_per_epoch)
+#   use_features -> 18 features/channel (bandpowers, ratios, etc.)
+# Both True -> concatenated per channel.
+use_raw = False
+use_features = True
+
+# Standardise each feature within each subject (kills inter-subject scale shift).
+per_subject_zscore = True
+
+# Only effective with use_raw AND use_features: scales raw block to match
+# feature-block L2 norm (otherwise raw dominates ~167x).
+raw_feature_balance = False
+
+# Past-only temporal context (0 = off). Critical for transition stages.
+context_window = 3
+
+# True -> symmetric context (t-w..t..t+w). Breaks causality (offline only).
+bidirectional_context = True
+
+# Per-subject preprocessing cache; hashes all params + EDF/XML mtimes.
+cache_dir = ../cache
+
+# auto -> $SLURM_CPUS_PER_TASK or -1
+n_jobs = auto
+
+test_size = 0.3
+val_size = 0.2
+
+# 2D+time embedding plot: keep every Nth epoch per subject (1 = all).
+# Grey trajectory lines are always off; use this to thin the cloud.
+plot_epoch_stride = 10
+
+# Per-subject val hypnogram + probability plots: cap how many subjects get
+# their own pair of plots. Random sample seeded by `seed`. 0 = no plots.
+val_plot_max_subjects = 5
+
+# One of: knn, logreg, rf, xgb. Only the matching block below is read.
+classifier = logreg
+
+[cebra]
+model_architecture = offset1-model
+batch_size = 512
+learning_rate = 3e-4
+output_dimension = 20
+max_iterations = 6000
+conditional = discrete
+distance = cosine
+temperature = 1.0
+
+[knn]
+metric = cosine
+tune_k = True
+k_candidates = (5, 11, 15, 25, 51)
+cv_splits = 3
+
+[logreg]
+tune = True
+C_candidates = (0.01, 0.1, 1.0, 10.0, 100.0)
+cv_splits = 3
+class_weight = balanced
+max_iter = 1000
+
+[rf]
+tune = False
+n_estimators = 300
+max_depth = None
+max_depth_candidates = (None, 8, 16, 32)
+cv_splits = 3
+class_weight = balanced
+
+[xgb]
+tune = False
+n_estimators = 300
+max_depth = 6
+max_depth_candidates = (3, 6, 9)
+learning_rate = 0.1
+cv_splits = 3
+class_weight = balanced
