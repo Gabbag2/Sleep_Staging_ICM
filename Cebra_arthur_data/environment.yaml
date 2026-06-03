@@ -1,0 +1,47 @@
+# Conda environment for the Cebra_arthur_data sleep-staging pipeline
+# (CEBRA + classifier on the C1/HI/N1 cohort dataset).
+#
+# Create it:
+#     conda env create -f Cebra_arthur_data/environment.yaml
+#     conda activate cebra_sleep
+#
+# Run the pipeline (from the repo root, the parent of Cebra_arthur_data/):
+#     python -m Cebra_arthur_data.pipeline.run
+#
+# Versions below are pinned to the exact set the pipeline was validated with.
+#
+# GPU vs CPU:
+#   The torch pin (`2.5.1+cu121`) is a CUDA 12.1 build pulled from the PyTorch
+#   wheel index. If you have no NVIDIA GPU, delete the `--extra-index-url` line
+#   and change the torch line to `torch==2.5.1` (CPU build). CEBRA runs on CPU
+#   too, just slower.
+
+name: cebra_sleep
+
+channels:
+  - conda-forge
+
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+      # --- PyTorch (CUDA 12.1 build); see GPU vs CPU note above ---
+      - --extra-index-url https://download.pytorch.org/whl/cu121
+      - torch==2.5.1+cu121
+
+      # --- core representation model ---
+      - cebra==0.6.0
+
+      # --- scientific stack ---
+      - numpy==1.25.2
+      - scipy==1.11.3
+      - scikit-learn==1.7.2
+      - joblib==1.5.3
+
+      # --- EEG/EDF I/O + preprocessing ---
+      - mne==1.7.0
+
+      # --- classifier + embedding viz ---
+      - xgboost==3.2.0
+      - umap-learn==0.5.12
+      - matplotlib==3.8.0
