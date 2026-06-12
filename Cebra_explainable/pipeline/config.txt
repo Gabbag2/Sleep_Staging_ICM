@@ -1,0 +1,172 @@
+# Cebra_shhs pipeline config.
+# - key = value, parsed with ast.literal_eval (True/False/0.3/None/(3, 6, 9) work)
+# - `channels` is comma-split into a list of strings
+# - `n_jobs = auto` honours $SLURM_CPUS_PER_TASK, else -1
+# - data_dir / output_dir / cache_dir are resolved relative to this file
+#   when not absolute.
+
+seed = 42
+data_dir = /network/iss/dreamteam/FM_Sleep/shhs_data/shhs/polysomnography
+output_dir = ../outputs
+
+# Ideal default per user: EEG only. Add more comma-separated to extend, e.g.
+# channels = EEG, EEG(sec), EOG(L), EOG(R), EMG
+channels = EEG, EEG(sec)
+
+# Fallback when a requested channel is missing from a subject's EDF.
+# Format: missing: replacement, missing2: replacement2 (comma-separated).
+# Applied before zero-filling. SHHS: EEG (C4-A1) and EEG(sec) (C3-A2) are
+# near-twins, so substituting one for the other is safe.
+fallback_channels = EEG(sec): EEG, EEG: EEG(sec), EOG(L): EOG(R), EOG(R): EOG(L)
+
+# Preprocessing (changes here invalidate the cache automatically).
+# bandpass_l_freq / bandpass_h_freq is the EEG (and default) band.
+bandpass_l_freq = 0.3
+bandpass_h_freq = 35.0
+resample_sfreq = 128.0
+epoch_seconds = 30.0
+
+# Per-modality bandpass. Each channel is filtered by its modality (inferred
+# from the name: EMG*->emg, EOG*->eog, else eeg). EEG uses the band above.
+# EOG defaults to the EEG band; EMG keeps high-frequency muscle-tone power
+# (the Wake-vs-REM-atonia signal) that the 35 Hz EEG low-pass would remove.
+# With an EEG-only channel set these collapse to the EEG band (no cache change).
+eog_bandpass_l_freq = 0.3
+eog_bandpass_h_freq = 35.0
+emg_bandpass_l_freq = 10.0
+emg_bandpass_h_freq = 60.0
+
+# Optional explicit channel->modality override when a name doesn't follow the
+# convention above. Format: name: modality, name2: modality2 (modality in
+# eeg/eog/emg). Leave commented to use name-based inference.
+# channel_modalities = EMG: emg, EOG(L): eog, EOG(R): eog
+
+# Two independent input streams (at least one True):
+#   use_raw      -> raw epoched EEG  (n_channels, samples_per_epoch)
+#   use_features -> 18 features/channel (bandpowers, ratios, etc.)
+# Both True -> concatenated per channel.
+use_raw = False
+use_features = True
+
+# Standardise each feature within each subject (kills inter-subject scale shift).
+per_subject_zscore = True
+
+# Only effective with use_raw AND use_features: scales raw block to match
+# feature-block L2 norm (otherwise raw dominates ~167x).
+raw_feature_balance = False
+
+# Past-only temporal context (0 = off). Critical for transition stages.
+context_window = 2
+
+# True -> symmetric context (t-w..t..t+w). Breaks causality (offline only).
+bidirectional_context = False
+
+# Per-subject preprocessing cache; hashes all params + EDF/XML mtimes.
+cache_dir = ../cache
+
+# auto -> $SLURM_CPUS_PER_TASK or -1
+n_jobs = auto
+
+# Cap how many subjects are used (-1 or 0 = use all). Takes the first N of the
+# sorted shhs1-then-shhs2 EDF list, so a cap below the shhs1 count pulls only
+# shhs1 subjects. Each cap value gets its own cache namespace.
+max_subjects = -1
+
+test_size = 0.2
+val_size = 0.1
+
+# 2D+time embedding plot: keep every Nth epoch per subject (1 = all).
+# Grey trajectory lines are always off; use this to thin the cloud.
+plot_epoch_stride = 10
+
+# Latent-space embedding plots: keep only the first N subjects of each split
+# (1 = one person's whole night, -1 or 0 = all subjects). PCA/UMAP is fit only
+# on the kept points. Combines with plot_epoch_stride, which thins epochs
+# within each kept subject.
+plot_max_subjects = 5
+
+# Per-subject val hypnogram + probability plots: cap how many subjects get
+# their own pair of plots. Random sample seeded by `seed`. 0 = no plots.
+val_plot_max_subjects = 5
+
+# One of: knn, logreg, rf, xgb. Only the matching block below is read.
+classifier = logreg
+
+# Embedding backend:
+#   cebra  -> high-level supervised-discrete CEBRA estimator (reads [cebra]).
+#   xcebra -> regularized multi-objective solver + Jacobian regulariser, the
+#             explainable path that enables attribution maps (reads [xcebra]
+#             and, if run_attribution, [attribution]).
+model_backend = xcebra
+
+[cebra]
+model_architecture = offset1-model
+batch_size = 100
+learning_rate = 3e-4
+output_dimension = 22
+max_iterations = 6000
+conditional = discrete
+distance = cosine
+temperature = 1.0
+
+[knn]
+metric = cosine
+tune_k = True
+k_candidates = (5, 11, 15, 25, 51)
+cv_splits = 3
+
+[logreg]
+tune = True
+C_candidates = (0.01, 0.1, 1.0, 10.0, 100.0)
+cv_splits = 3
+class_weight = balanced
+max_iter = 1000
+
+[rf]
+tune = False
+n_estimators = 300
+max_depth = None
+max_depth_candidates = (None, 8, 16, 32)
+cv_splits = 3
+class_weight = balanced
+
+[xgb]
+tune = False
+n_estimators = 300
+max_depth = 6
+max_depth_candidates = (3, 6, 9)
+learning_rate = 0.1
+cv_splits = 3
+class_weight = balanced
+
+# xCEBRA backend (only read when model_backend = xcebra).
+# Two contrastive objectives: a stage-conditioned one on the [stage_slice] of
+# the embedding, and a time-consistency one on [time_slice]. The Jacobian
+# regulariser weight ramps 0 -> reg_end_weight over [reg_on_frac, reg_off_frac]
+# fractions of num_steps. See model/xcebra.py.
+[xcebra]
+model_architecture = offset1-model
+num_units = 128
+output_dimension = 22
+stage_slice = (0, 22)
+time_slice = (12, 22)
+time_offset = 10
+stage_time_delta = 1
+temperature = 1.0
+batch_size = 100
+learning_rate = 3e-4
+num_steps = 6000
+reg_start_weight = 0.0
+reg_end_weight = 0.1
+reg_on_frac = 0.25
+reg_off_frac = 0.5
+
+# Attribution stage (only runs for model_backend = xcebra and run_attribution).
+# method: any cebra attribution name (jacobian-based-batched is the xCEBRA
+# "Inverted Neuron Gradient"). attribution_max_samples caps the epochs fed to
+# the Jacobian (cost scales with N x output_dim x input_dim).
+[attribution]
+run_attribution = True
+method = jacobian-based-batched
+attribution_max_samples = 2000
+attribution_batch_size = 100
