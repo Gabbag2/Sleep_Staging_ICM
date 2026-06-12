@@ -23,10 +23,15 @@ import json
 import os
 from typing import Any, Dict, Optional, Tuple
 
+import joblib
 import numpy as np
 
 from ..metrics.hypnogram import plot_hypnograms, plot_predicted_proba
-from ..metrics.metrics import compute_all_metrics, print_metrics
+from ..metrics.metrics import (
+    compute_all_metrics,
+    compute_confidence_metrics,
+    print_metrics,
+)
 from ..metrics.visualisation import plot_confusion_matrix
 from ..model.knn import fit_knn, pick_k
 from ..model.logistic_regression import fit_logreg, pick_C
@@ -175,11 +180,21 @@ def run_classification(
         name, config, emb_train, y_train, sids_train, emb_val, y_val,
     )
 
+    # Persist the fitted 2nd-stage model so inference can load it directly
+    # (CEBRA is the 1st model in cebra_model.pt; this is the classifier on top).
+    joblib.dump(clf, os.path.join(out_dir, "classifier.joblib"))
+    logger.info("[classification] classifier saved to %s/classifier.joblib", out_dir)
+
     # ---- 2. predict on test -------------------------------------------------
     y_pred = clf.predict(emb_test)
+    proba_test = clf.predict_proba(emb_test)
 
     # ---- 3. metrics ---------------------------------------------------------
     metrics = compute_all_metrics(y_test, y_pred)
+    metrics["confidence_thresholded"] = compute_confidence_metrics(
+        y_test, y_pred, proba_test,
+        float(config.get("confidence_threshold", 0.0)),
+    )
     metrics["classifier"] = descr
     print_metrics(metrics)
 

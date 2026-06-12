@@ -111,6 +111,92 @@ def _stack_context(
     return np.concatenate(blocks, axis=-1).astype(np.float32)
 
 
+def _epochs_to_X(
+    epochs: np.ndarray,
+    sfreq: float,
+    use_raw: bool,
+    use_features: bool,
+    per_subject_zscore: bool,
+    raw_feature_balance: bool,
+    context_window: int,
+    bidirectional_context: bool,
+) -> np.ndarray:
+    """Turn one subject's ``(n_epochs, C, samples)`` block into the CEBRA input X.
+
+    Shared by training (`_process_one_edf`) and inference
+    (`process_edf_for_inference`) so the raw/feature concat, per-subject z-score,
+    raw/feature balance and temporal-context stacking are byte-for-byte identical.
+    """
+    raw_block = epochs if use_raw else None
+
+    feat_block = None
+    if use_features:
+        feat_block = extract_features_batch(epochs, sfreq)
+        if per_subject_zscore:
+            mean = feat_block.mean(axis=0, keepdims=True)
+            std = feat_block.std(axis=0, keepdims=True) + 1e-8
+            feat_block = ((feat_block - mean) / std).astype(np.float32)
+
+    if raw_block is not None and feat_block is not None:
+        if raw_feature_balance:
+            scale = float(np.sqrt(raw_block.shape[-1] / feat_block.shape[-1]))
+            raw_block = (raw_block / scale).astype(np.float32)
+        X = np.concatenate([raw_block, feat_block], axis=-1)
+    elif feat_block is not None:
+        X = feat_block
+    else:
+        X = raw_block
+
+    X = _stack_context(X, context_window, bidirectional=bidirectional_context)
+    return X.astype(np.float32)
+
+
+def process_edf_for_inference(
+    edf_path: str,
+    channels: Sequence[str],
+    use_raw: bool,
+    use_features: bool,
+    per_subject_zscore: bool,
+    raw_feature_balance: bool,
+    context_window: int = 0,
+    bidirectional_context: bool = False,
+    l_freq: float = 0.3,
+    h_freq: float = 35.0,
+    sfreq: float = 128.0,
+    epoch_seconds: float = 30.0,
+    fallback_channels: Optional[Mapping[str, str]] = None,
+) -> Tuple[np.ndarray, str]:
+    """Build one recording's CEBRA input X from a label-free EDF (no hypnogram).
+
+    Mirrors `_process_one_edf` but drops the label path: every 30 s epoch in the
+    recording is kept (n_epochs derived from signal length) and no `keep` mask is
+    applied. Returns ``(X, sid)`` where ``sid`` is the EDF filename stem.
+    """
+    sid = _subject_id_from_edf(edf_path)
+    data, ch_names, actual_sfreq = preprocess_recording(
+        edf_path, channels=channels,
+        l_freq=l_freq, h_freq=h_freq, sfreq=sfreq,
+        fallback_channels=fallback_channels,
+    )
+    data = select_channels(
+        data, ch_names, channels,
+        fallback=fallback_channels, logger=logger,
+    )
+
+    samples_per_epoch = int(round(epoch_seconds * actual_sfreq))
+    n_epochs = data.shape[1] // samples_per_epoch
+    epochs = epoch_recording(
+        data, actual_sfreq, n_epochs=n_epochs, epoch_seconds=epoch_seconds,
+    )
+
+    X = _epochs_to_X(
+        epochs, actual_sfreq,
+        use_raw, use_features, per_subject_zscore, raw_feature_balance,
+        context_window, bidirectional_context,
+    )
+    return X.astype(np.float32), sid
+
+
 def _process_one_edf(
     edf_path: str,
     hyp_path: str,
@@ -153,27 +239,11 @@ def _process_one_edf(
     keep = labels >= 0
     epochs, labels = epochs[keep], labels[keep]
 
-    raw_block = epochs if use_raw else None
-
-    feat_block = None
-    if use_features:
-        feat_block = extract_features_batch(epochs, actual_sfreq)
-        if per_subject_zscore:
-            mean = feat_block.mean(axis=0, keepdims=True)
-            std = feat_block.std(axis=0, keepdims=True) + 1e-8
-            feat_block = ((feat_block - mean) / std).astype(np.float32)
-
-    if raw_block is not None and feat_block is not None:
-        if raw_feature_balance:
-            scale = float(np.sqrt(raw_block.shape[-1] / feat_block.shape[-1]))
-            raw_block = (raw_block / scale).astype(np.float32)
-        X = np.concatenate([raw_block, feat_block], axis=-1)
-    elif feat_block is not None:
-        X = feat_block
-    else:
-        X = raw_block
-
-    X = _stack_context(X, context_window, bidirectional=bidirectional_context)
+    X = _epochs_to_X(
+        epochs, actual_sfreq,
+        use_raw, use_features, per_subject_zscore, raw_feature_balance,
+        context_window, bidirectional_context,
+    )
 
     return X.astype(np.float32), labels.astype(np.int64), sid
 

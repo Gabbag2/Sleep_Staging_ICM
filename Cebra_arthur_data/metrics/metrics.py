@@ -55,6 +55,48 @@ def compute_all_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, Any
     return metrics
 
 
+def compute_confidence_metrics(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    y_proba: np.ndarray,
+    threshold: float,
+) -> Dict[str, Any]:
+    """Metrics restricted to *confident* predictions.
+
+    Keeps only epochs whose argmax predicted probability (``y_proba.max(axis=1)``)
+    is ``>= threshold`` and scores accuracy / balanced accuracy / kappa on that
+    subset. ``coverage`` is the fraction of epochs kept — the accuracy/coverage
+    trade-off this metric exposes. With ``threshold = 0.0`` everything is kept
+    and the numbers match the plain panel.
+    """
+    confidence = np.asarray(y_proba).max(axis=1)
+    mask = confidence >= threshold
+    n_total = int(mask.size)
+    n_confident = int(mask.sum())
+
+    if n_confident == 0:
+        return {
+            "threshold": float(threshold),
+            "n_total": n_total,
+            "n_confident": 0,
+            "coverage": 0.0,
+            "accuracy": None,
+            "balanced_accuracy": None,
+            "cohen_kappa": None,
+        }
+
+    yt, yp = y_true[mask], y_pred[mask]
+    return {
+        "threshold": float(threshold),
+        "n_total": n_total,
+        "n_confident": n_confident,
+        "coverage": float(n_confident / n_total),
+        "accuracy": float(accuracy_score(yt, yp)),
+        "balanced_accuracy": float(balanced_accuracy_score(yt, yp)),
+        "cohen_kappa": float(cohen_kappa_score(yt, yp)),
+    }
+
+
 def print_metrics(metrics: Dict[str, Any]) -> None:
     """Pretty-print the headline numbers + classification report."""
     print("=" * 60)
@@ -63,6 +105,16 @@ def print_metrics(metrics: Dict[str, Any]) -> None:
     print(f"  macro F1           : {metrics['macro_f1']:.4f}")
     print(f"  weighted F1        : {metrics['weighted_f1']:.4f}")
     print(f"  Cohen's kappa      : {metrics['cohen_kappa']:.4f}")
+    conf = metrics.get("confidence_thresholded")
+    if conf is not None:
+        thr, cov = conf["threshold"], conf["coverage"]
+        acc = conf["accuracy"]
+        acc_str = "n/a" if acc is None else f"{acc:.4f}"
+        print("-" * 60)
+        print(
+            f"  confident acc (>={thr:.2f}): {acc_str}   "
+            f"coverage: {cov:.2f} ({conf['n_confident']}/{conf['n_total']})"
+        )
     print("-" * 60)
     print(metrics["classification_report"])
     print("=" * 60)

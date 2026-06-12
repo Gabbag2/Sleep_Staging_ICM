@@ -89,6 +89,50 @@ def plot_predicted_proba(
     plt.close(fig)
 
 
+def plot_hypnogram(
+    y: np.ndarray,
+    save_path: Optional[str] = None,
+    title: str = "Hypnogram",
+    epoch_seconds: int = 30,
+    subject_id: Optional[str] = None,
+    color: str = "tab:orange",
+) -> None:
+    """Single-panel hypnogram for one prediction series.
+
+    Y-axis ticks use sleep-stage names in the standard order (W, REM, N1, N2,
+    N3, top-to-bottom). X-axis is in hours. Labels not in `INT_TO_STAGE`
+    (e.g. ``-1`` for "below confidence threshold") become NaN, so the step
+    trace shows a gap there instead of a stage.
+    """
+    import matplotlib.pyplot as plt
+
+    pos = {c: i for i, c in enumerate(_STAGE_ORDER)}
+    y_pos = np.array([pos.get(int(v), np.nan) for v in y], dtype=float)
+    n = len(y)
+    x = np.arange(n) * epoch_seconds / 3600.0
+
+    fig, ax = plt.subplots(figsize=(12, 3))
+    ax.step(x, y_pos, where="post", lw=1.0, color=color)
+    ax.set_yticks(range(len(_STAGE_ORDER)))
+    ax.set_yticklabels([_stage_name(c) for c in _STAGE_ORDER])
+    ax.invert_yaxis()  # W at top, N3 at bottom
+    ax.set_ylabel("Stage")
+    ax.grid(True, alpha=0.3)
+    if n:
+        ax.set_xlim(x[0], x[-1])
+
+    full_title = title if subject_id is None else f"{title} — {subject_id}"
+    ax.set_title(full_title)
+    ax.set_xlabel("Time (h)")
+    fig.tight_layout()
+
+    if save_path:
+        os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
+        fig.savefig(save_path, dpi=150)
+        logger.info("[viz] saved hypnogram plot to %s", save_path)
+    plt.close(fig)
+
+
 def plot_hypnograms(
     y_true: np.ndarray,
     y_pred: np.ndarray,

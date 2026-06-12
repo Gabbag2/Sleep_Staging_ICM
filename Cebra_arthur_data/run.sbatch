@@ -1,13 +1,13 @@
 #!/bin/bash
 #SBATCH --job-name=cebra_sleep_staging
-#SBATCH --output=/network/iss/dreamteam/FM_Sleep/gab_serveur/Cebra/logs/%x-%j.out
-#SBATCH --error=/network/iss/dreamteam/FM_Sleep/gab_serveur/Cebra/logs/%x-%j.err
-#SBATCH --chdir=/network/iss/dreamteam/FM_Sleep/gab_serveur
+#SBATCH --output=/network/iss/dreamteam/FM_Sleep/Cebra_arthur_data/logs/%x-%j.out
+#SBATCH --error=/network/iss/dreamteam/FM_Sleep/Cebra_arthur_data/logs/%x-%j.err
+#SBATCH --chdir=/network/iss/dreamteam/FM_Sleep
 #SBATCH --time=04:00:00
 #SBATCH --partition=gpu-all
 #SBATCH --gres=gpu:1
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=32G
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
 
 set -e
 
@@ -27,4 +27,4 @@ if torch.cuda.is_available():
     print("GPU:", torch.cuda.get_device_name(0))
 PY
 
-python -m Cebra.pipeline.run
+python -m Cebra_arthur_data.pipeline.run
