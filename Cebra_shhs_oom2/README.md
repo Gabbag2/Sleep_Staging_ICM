@@ -114,8 +114,7 @@ Generated under `outputs/`:
   val subject when `val_size > 0` (capped by `val_plot_max_subjects`).
 
 Example test-set metrics on a 20-subject SHHS slice with the default
-config (`EEG`, features-only, `context_window = 2`, bidirectional, XGBoost
-300 trees / depth 6 / lr 0.1):
+config (`EEG, EEG(sec), EOG(L), EOG(R), EMG`, features-only, `context_window = 2`, bidirectional, logreg):
 
 | | acc | bal. acc | macro F1 | weighted F1 | κ |
 |---|---:|---:|---:|---:|---:|

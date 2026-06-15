@@ -93,34 +93,6 @@ Cebra_explainable/
 
 ---
 
-## Data
-
-The dataloader expects the SHHS / NSRR layout under `data_dir`:
-
-```
-data_dir/edfs/shhs1/shhs1-<id>.edf
-data_dir/edfs/shhs2/shhs2-<id>.edf
-data_dir/annotations-events-nsrr/shhs1/shhs1-<id>-nsrr.xml
-data_dir/annotations-events-nsrr/shhs2/shhs2-<id>-nsrr.xml
-```
-
-Each EDF is paired with its `*-nsrr.xml` hypnogram. `Stages|Stages` scored events
-are expanded into per-epoch labels and mapped to **5-class AASM** stages:
-
-| label | stage | SHHS codes |
-|------:|:------|:-----------|
-| 0 | W (wake)  | 0 |
-| 1 | N1        | 1 |
-| 2 | N2        | 2 |
-| 3 | N3        | 3, 4 (N4 merged into N3) |
-| 4 | REM       | 5 |
-
-Unscored / unknown epochs (`-1`) are dropped. To keep EDF I/O memory-safe, only
-the requested channels (plus fallbacks) are read — MNE's `include=` avoids the
-multi-GB allocation that parsing the full file would cause.
-
----
-
 ## Install & environment
 
 The code targets the cluster conda env **`sleepfm_env`**, which provides:
@@ -130,14 +102,6 @@ The code targets the cluster conda env **`sleepfm_env`**, which provides:
 - `cvxpy` and `captum` — required dependencies of `cebra.attribution`,
 - `torch` (CUDA), `mne`, `scikit-learn`, `scipy`, `numpy`, `joblib`,
   `matplotlib`, and optionally `umap-learn` / `xgboost`.
-
-```bash
-conda activate sleepfm_env
-```
-
-> The package is imported as `Cebra_explainable`, so run everything from the
-> **parent directory** (the one that *contains* `Cebra_explainable/`) — or
-> ensure that directory is on `PYTHONPATH`.
 
 ---
 
@@ -253,21 +217,6 @@ Without `cache_dir` the pipeline falls back to a legacy single-array path
 
 ---
 
-## Honest evaluation
-
-Hyperparameter tuning (`pick_k` / `pick_C` / `pick_rf` / `pick_xgb`) supports
-three CV modes, in decreasing order of honesty:
-
-1. **Held-out val** (set `val_size > 0`): the embedder never saw these
-   subjects — the only mode whose CV score tracks the final test score.
-2. **GroupKFold** on subject ids: folds never share a subject, but the embedder
-   was trained on all of them → optimistic by ~0.10–0.20.
-3. **StratifiedKFold** (fallback): epoch-wise, fully leaky — baseline only.
-
-The final reported numbers are always on the held-out **test** subjects.
-
----
-
 ## Outputs
 
 Written to `output_dir`:
@@ -319,5 +268,3 @@ in use.
 - `save_xcebra` stores the encoder + config (enough to re-attribute), but
   embedding via `solver.transform` requires a live training run; re-train to
   embed new data from a checkpoint.
-- The pipeline runs in `sleepfm_env`; `cebra.attribution` needs `cvxpy` and
-  `captum` present in that env.

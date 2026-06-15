@@ -13,10 +13,12 @@ matrix, latent-space plots and per-subject hypnograms. A separate
 
 ## Highlights
 
-- **Causal or bidirectional temporal context** stitched per subject —
-  context never bridges recordings.
+- **Causal or bidirectional temporal context**: score using past epochs only,
+  or also look into the future (offline scoring).
+- **Context window**: choose how many neighbouring epochs to stack. Useful for
+  transition stages — the input becomes the features for `(t-w … t … t+w)`.
 - **Channel-aware loader**: configurable channel list with per-channel
-  fallback before zero-fill.
+  fallback (`EEG(sec) → EEG`, `EOG(L) → EOG(R)` ...) before zero-fill.
 - **Four classifiers** swappable via a single config key, each with
   optional CV tuning on the held-out val subjects. The fitted classifier is
   saved to `outputs/classifier.joblib` for reuse at inference.
@@ -37,16 +39,15 @@ python -m Cebra_arthur_data.pipeline.run --config Cebra_arthur_data/pipeline/con
 
 SLURM submission scripts are included: [run.sbatch](run.sbatch) (training),
 [inference.sbatch](inference.sbatch) (score new EDFs),
-[matrix.sbatch](matrix.sbatch) (U-Sleep vs us confusion matrix).
+[matrix.sbatch](matrix.sbatch) (U-Sleep vs this pipeline, confusion matrix).
 
 ### Requirements
 
-- Python 3.10+ (tested with 3.10 and 3.12)
+- Python 3.10+
 - `numpy`, `scipy`, `pandas`, `scikit-learn`, `xgboost`, `mne`, `matplotlib`,
   `joblib`
 - `torch` (CUDA recommended for CEBRA training)
-- `cebra` and `umap-learn` (imported lazily — only required if you actually
-  train CEBRA or generate UMAP projections)
+- `cebra` and `umap-learn`
 
 ## Configuration
 
@@ -56,12 +57,13 @@ parsed by [`pipeline/config.py`](pipeline/config.py) with
 
 | key | meaning |
 | --- | --- |
-| `data_dir` | flat folder of `<id>.edf` + `PSG4_Hypnogram_Export_<id>.txt` |
-| `channels` | comma-separated list, e.g. `Fp1` or `F3, F4` |
+| `channels` | comma-separated list, e.g. `Fp1` or `F3, F4` ... |
 | `fallback_channels` | `missing: replacement` pairs applied before zero-fill |
 | `bandpass_l_freq`, `bandpass_h_freq`, `resample_sfreq`, `epoch_seconds` | preprocessing (cache-invalidating) |
-| `use_raw`, `use_features`, `raw_feature_balance` | input streams |
-| `per_subject_zscore` | kill recording-level scale shift |
+| `use_raw` | also feed the raw signal in addition to features (`False` recommended) |
+| `use_features` | feed the engineered features (`True` recommended) |
+| `raw_feature_balance` | when both streams are on, rescale them so the raw block doesn't dominate |
+| `per_subject_zscore` | normalise each feature within each subject independently — kills recording-level scale shift |
 | `context_window`, `bidirectional_context` | temporal context stitched per subject |
 | `test_size`, `val_size` | subject-wise split fractions |
 | `confidence_threshold` | epochs below this max-prob are excluded from the confidence-thresholded metric / blanked in the inference thresholded hypnogram |
@@ -148,8 +150,10 @@ python -m Cebra_arthur_data.inference.inference --input <file_or_dir> \
 
 [`inference/u-sleep-vs-me.py`](inference/u-sleep-vs-me.py) plots the confusion
 matrix (+ agreement and Cohen's κ) between a U-Sleep soft hypnogram
-(`*_hypnogram_raw.npy`) and our `*_predictions.csv`, aligning both to 30 s
-epochs. Run it directly (hyphenated name → not a module) or via
+(`*_hypnogram_raw.npy`) and one of our per-epoch prediction CSVs, aligning both
+to 30 s epochs. Point `--pred` at either `<stem>_argmax.csv` or
+`<stem>_thresholded.csv` (the script reads the `stage_int` column from
+whichever file). Run it directly (hyphenated name → not a module) or via
 `sbatch matrix.sbatch` after editing the two paths. If U-Sleep's per-class
 counts look wrong, fix `USLEEP_COL_TO_INT` at the top of the script.
 
@@ -173,11 +177,19 @@ Generated under `outputs/`:
 ## Design notes
 
 - **CEBRA mode**: supervised-discrete on stage labels (`conditional =
-  discrete`), cosine distance. Inputs are flattened `(N, C, T) →
-  (N, C·T)` inside `model/Cebra.py::_flatten` before `.fit`/`.transform`.
-- **Default architecture** is `offset1-model` (simple MLP). In feature
-  mode this is the right choice — features are already a compact
-  representation, a CNN would be overkill.
+  discrete`), cosine distance.
+
+- **32 features per channel** ([`preprocessing/features.py`](preprocessing/features.py)):
+  9 absolute + 9 relative bandpowers (slow/fast delta, delta, theta, alpha,
+  slow/fast spindle, sigma, beta), 3 power ratios (δ/α, θ/α, δ/β), spectral
+  entropy, spectral edge (95 %) and median frequency, plus time-domain std,
+  rms, skewness, kurtosis, zero-crossing rate, Petrosian FD and the two Hjorth
+  parameters.
+
+- **Per-subject z-score** is applied in `dataloader.build_dataset` right
+  after feature extraction, before subjects are concatenated. Each test
+  subject is z-scored against its own stats — no leakage.
+
 - **Temporal context** is concatenated along the last axis per subject
   only. Causal mode pads the start (`[t-w, …, t]`); bidirectional pads
   both ends (`[t-w, …, t, …, t+w]`) and breaks causality (offline only).
@@ -187,12 +199,12 @@ Generated under `outputs/`:
 
 ## Known limitations
 
-- Raw flattened EEG → MLP is a weak feature extractor; per-band power
-  features converge faster and generalise better. The defaults reflect
-  that (`use_features = True`, `use_raw = False`).
-- N1 recall is the usual bottleneck. Bidirectional temporal context helps
-  somewhat but class imbalance and scoring noise remain.
+- Training and inference are fast, but feature extraction is slow, and the
+  per-subject cache needs a lot of storage. Enabling `use_raw = True` on top of
+  that is impractical (the raw blocks blow up the cache).
+
 - Inference is only valid when the new EDFs are preprocessed with the **same**
   config as training; feeding a different montage (e.g. bipolar vs referential)
   is dimensionally fine but may be somewhat off-distribution.
-```
+
+- For other limitations and possible improvements, see the main [README](../README.md). :)

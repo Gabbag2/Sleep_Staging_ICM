@@ -13,12 +13,17 @@ latent-space plots and per-subject hypnograms.
 
 ## Highlights
 
-- **Causal or bidirectional temporal context** stitched per subject —
-  context never bridges recordings.
+- **Causal or bidirectional temporal context**: score using past epochs only,
+  or also look into the future (offline scoring).
+- **Context window**: choose how many neighbouring epochs to stack. Useful for
+  transition stages — the input becomes the features for `(t-w … t … t+w)`.
 - **Channel-aware loader**: configurable channel list with per-channel
   fallback (`EEG(sec) → EEG`, `EOG(L) → EOG(R)` ...) before zero-fill.
 - **Four classifiers** swappable via a single config key, each with
   optional CV tuning on the held-out val subjects.
+- **Per-modality processing**: each channel is filtered and featurised
+  according to its modality (EEG / EOG / EMG / ECG) — see
+  [Modalities](#modalities-per-channel-filtering--features).
 - Reproducibility: `seed_everything` covers Python / NumPy / PyTorch / cuDNN.
 
 ## Quick start
@@ -29,11 +34,6 @@ python -m Cebra_other_features.pipeline.run
 # or with a custom config:
 python -m Cebra_other_features.pipeline.run --config Cebra_other_features/pipeline/config.txt
 ```
-
-The package uses relative imports, so the module name in the run command must
-match this folder's name (`Cebra_other_features`). The bundled SLURM script runs
-`Cebra.pipeline.run` because the folder is checked out as `Cebra/` on the cluster.
-
 A SLURM submission script is included ([run.sbatch](run.sbatch)) for
 GPU-cluster runs.
 
@@ -42,9 +42,7 @@ GPU-cluster runs.
 - Python 3.10+ (tested with 3.10 and 3.12)
 - `numpy`, `scipy`, `pandas`, `scikit-learn`, `xgboost`, `mne`, `matplotlib`
 - `torch` (CUDA recommended for CEBRA training)
-- `cebra` and `umap-learn` (imported lazily — only required if you actually
-  train CEBRA or generate UMAP projections)
-
+- `cebra` and `umap-learn`
 ## Configuration
 
 Every knob lives in [`pipeline/config.txt`](pipeline/config.txt) (flat INI,
@@ -54,11 +52,15 @@ parsed by [`pipeline/config.py`](pipeline/config.py) with
 | key | meaning |
 | --- | --- |
 | `data_dir` | root of the SHHS distribution (`polysomnography/`) |
-| `channels` | comma-separated list, e.g. `EEG, EEG(sec), EOG(L), EOG(R), EMG` |
+| `channels` | channels used, e.g. `channels = EEG, EEG(sec)` |
 | `fallback_channels` | `missing: replacement` pairs applied before zero-fill |
-| `bandpass_l_freq`, `bandpass_h_freq`, `resample_sfreq`, `epoch_seconds` | preprocessing (cache-invalidating) |
-| `use_raw`, `use_features`, `raw_feature_balance` | input streams |
-| `per_subject_zscore` | kill recording-level scale shift |
+| `channel_modalities` | optional `channel: modality` overrides (`eeg`/`eog`/`emg`/`ecg`); inferred from the channel name otherwise |
+| `modality_bands` | optional `modality: low-high` bandpass overrides in Hz, e.g. `emg: 20-60` |
+| `bandpass_l_freq`, `bandpass_h_freq` | the **EEG** bandpass (Hz); also the default for any channel whose modality has no band of its own — see [Modalities](#modalities-per-channel-filtering--features) |
+| `use_raw` | also feed the raw signal in addition to features (`False` recommended) |
+| `use_features` | feed the engineered features (`True` recommended) |
+| `raw_feature_balance` | when both streams are on, rescale them so the raw block doesn't dominate |
+| `per_subject_zscore` | normalise each feature within each subject independently — kills recording-level scale shift |
 | `context_window`, `bidirectional_context` | temporal context stitched per subject |
 | `test_size`, `val_size` | subject-wise split fractions |
 | `classifier` | one of `knn`, `logreg`, `rf`, `xgb` |
@@ -69,6 +71,69 @@ parsed by [`pipeline/config.py`](pipeline/config.py) with
 `-1` (all cores). `data_dir`, `output_dir`, `cache_dir` are resolved
 relative to `config.txt` when they aren't absolute, so the config is
 portable.
+
+## Modalities (per-channel filtering & features)
+
+This pipeline does **not** treat every channel as EEG. Each channel is assigned a
+**modality** — one of `eeg | eog | emg | ecg` — and the modality decides two
+things: the **bandpass** applied to that channel and the **feature set**
+extracted from it. All of this logic lives in
+[`preprocessing/modalities.py`](preprocessing/modalities.py).
+
+**How the modality is chosen.** By default it is inferred from the channel name
+(case-insensitive substring match: `eog → eog`, `emg → emg`, `ecg`/`ekg → ecg`,
+`eeg → eeg`), which already covers the SHHS names (`EEG`, `EEG(sec)`, `EOG(L)`,
+`EOG(R)`, `EMG`). Anything unrecognised falls back to `eeg` with a one-time
+warning, so a typo never silently changes a band. Override per channel with
+`channel_modalities` in `config.txt`
+(e.g. `channel_modalities = EMG: emg, EOG(L): eog`).
+
+### Bandpass per modality
+
+Each modality is filtered to the band that fits its signal. Channels are grouped
+by their resolved band and MNE is called once per distinct band
+([`bandpass_filter_by_modality`](preprocessing/preprocessing.py)). An EEG-only
+recording is therefore a single filter call over all channels — identical to the
+old single-band behaviour.
+
+| modality | default band (Hz) | why this band |
+| --- | --- | --- |
+| `eeg` | 0.3 – 35 | full sleep-EEG content (δ … β); comes from `bandpass_l/h_freq` |
+| `eog` | 0.3 – 35 | keep the EEG-band content the eye electrode picks up |
+| `emg` | 10 – 60 | chin muscle tone; the 10 Hz high-pass removes EEG/EOG bleed |
+| `ecg` | 0.5 – 40 | preserve the QRS complex / heart rate |
+
+### Features per modality
+
+Every channel gets the **32-feature broadband base** (these descriptors are
+generally informative on any biosignal, so no channel should lose them). EOG and
+EMG then **append** modality-specific extras on top:
+
+| modality | features | = base + extras |
+| --- | --- | --- |
+| `eeg` | 32 | 32 base |
+| `eog` | 39 | 32 + 7 eye-movement |
+| `emg` | 42 | 32 + 10 muscle-tone |
+| `ecg` | 32 | falls back to the EEG extractor |
+
+**Base (32, every channel)** — from the Welch PSD (4 s segments) and the
+time-domain signal: 9 absolute + 9 relative bandpowers (slow/fast δ, δ, θ, α,
+slow/fast spindle, σ, β), 3 power ratios (δ/α, θ/α, δ/β), spectral entropy,
+spectral edge (SEF95) and median frequency, then std, rms, skewness, kurtosis,
+zero-crossing rate, Petrosian fractal dimension and the two Hjorth parameters
+(mobility, complexity).
+
+**EOG extras (+7)** — eye-movement specifics the base misses: mean movement
+velocity, sub-band powers 0.3–1 Hz and 1–2 Hz, a slow-band dominance ratio
+(0.3–2 Hz over 0.3–30 Hz), signal range, 95th-percentile amplitude, and the rate
+of large deflections (REMs in REM sleep, blinks in wake).
+
+**EMG extras (+10)** — chin-tone measures concentrated in the 30–60 Hz band the
+base bands (≤ 30 Hz) can't see: absolute powers 30–45 / 45–60 / 30–60 Hz,
+relative powers 30–60 and 20–60 Hz (each over 10–60 Hz), log-variance,
+rectified-envelope mean and std, derivative RMS, and the spectral edge up to
+60 Hz.
+
 
 ## Repository layout
 
@@ -100,31 +165,12 @@ Cebra_other_features/
 └── run.sbatch                  # SLURM job (GPU)
 ```
 
-The per-subject preprocessing cache and run outputs are written to `cache_dir`
-and `output_dir` from the config (defaults `D:\cache` and `D:\outputs`), not
-inside the package.
-
-## Data contract
-
-- Source: NSRR SHHS distribution
-  (`polysomnography/edfs/shhs{1,2}/shhs{1,2}-<id>.edf` and
-  `polysomnography/annotations-events-nsrr/shhs{1,2}/shhs{1,2}-<id>-nsrr.xml`).
-- Only `<ScoredEvent>` blocks with `<EventType>Stages|Stages</EventType>`
-  are read. `<Start>` and `<Duration>` are in seconds and may span multiple
-  30 s epochs.
-- Stage mapping: `0→W, 1→N1, 2→N2, 3→N3, 4→N3 (N4 merged), 5→REM`.
-  Anything else (`Unscored`, `9`, …) is dropped (`-1`).
-- SHHS2 swaps a couple of non-neural channel names (`PR`, `AIRFLOW`),
-  but the EEG / EOG / EMG names match SHHS1, so a single `channels` list
-  covers both visits.
-
 ## Outputs
 
 Generated under `output_dir` (default `D:\outputs`):
 
 - `cebra_model.pt` — trained CEBRA model (load with `load_cebra`).
 - `embeddings.npz` — `emb_{train,test}`, `y_{train,test}`, `sids_{train,test}`.
-- `cebra_loss.png` — CEBRA InfoNCE training-loss curve.
 - `embedding_{train,test}_3d.png` — latent space coloured by stage.
 - `embedding_{train,test}_2d_time.png` — 2 latent neurons (PC1/PC2) vs.
   time-within-recording, one trajectory per subject.
@@ -134,41 +180,34 @@ Generated under `output_dir` (default `D:\outputs`):
 - `val_<sid>_proba.png`, `val_<sid>_hypnogram.png` — one pair per held-out
   val subject when `val_size > 0` (capped by `val_plot_max_subjects`).
 
-Illustrative test-set metrics on a 20-subject SHHS slice with the default
-config (`EEG`, features-only, `context_window = 2`, causal, XGBoost
-300 trees / depth 6 / lr 0.1):
+Illustrative test-set metrics on a 20-subject SHHS slice with all five channels
+(`EEG, EEG(sec), EOG(L), EOG(R), EMG`, features-only, `context_window = 2`,
+causal, logreg):
 
 | | acc | bal. acc | macro F1 | weighted F1 | κ |
 |---|---:|---:|---:|---:|---:|
-| test | 0.703 | 0.577 | 0.565 | 0.707 | 0.582 |
+| test | 0.82 | 0.80 | 0.743 | 0.83 | 0.753 |
 
-Per-class F1: `W 0.84 · N1 0.13 · N2 0.70 · N3 0.64 · REM 0.52` — N1 is
+Per-class F1: `W 0.92 · N1 0.38 · N2 0.80 · N3 0.75 · REM 0.86` — N1 is
 the usual bottleneck on SHHS.
 
 ## Design notes
 
 - **CEBRA mode**: supervised-discrete on stage labels (`conditional =
-  discrete`), cosine distance. Inputs are flattened `(N, C, T) →
-  (N, C·T)` inside `model/Cebra.py::_flatten` before `.fit`/`.transform`.
-- **Default architecture** is `offset1-model` (simple MLP). In feature
-  mode this is the right choice — features are already a compact
-  representation, a CNN would be overkill.
+  discrete`), cosine distance.
+
 - **Temporal context** is concatenated along the last axis per subject
   only. Causal mode pads the start (`[t-w, …, t]`); bidirectional pads
   both ends (`[t-w, …, t, …, t+w]`) and breaks causality (offline only).
-- **Per-subject z-score** is applied in `dataloader._process_one_edf` right
-  after feature extraction (column-wise per `(channel, feature)`), before
-  subjects are concatenated. Each test subject is z-scored against its own
-  stats — no leakage.
+- **Per-subject z-score** is applied in `dataloader.build_dataset` right
+  after feature extraction, before subjects are concatenated. Each test
+  subject is z-scored against its own stats — no leakage.
+
 
 ## Known limitations
 
-- Raw flattened EEG → MLP is a weak feature extractor; per-band power
-  features converge faster and generalise better. The defaults reflect
-  that (`use_features = True`, `use_raw = False`).
-- N1 recall is low — the canonical SHHS pain point. Bidirectional
-  temporal context helps somewhat but the underlying class imbalance and
-  scoring noise remain.
-- Subject shift across the ~8 400 SHHS nights is small relative to the
-  subject count, but per-subject z-score is still on by default to kill
-  recording-level drift.
+- Training and inference are fast, but feature extraction is slow, and the
+  per-subject cache needs a lot of storage. Enabling `use_raw = True` on top of
+  that is impractical (the raw blocks blow up the cache).
+
+- For other limitations and possible improvements, see the main [README](../README.md). :)
