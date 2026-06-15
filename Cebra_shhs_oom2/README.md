@@ -12,8 +12,10 @@ matrix, latent-space plots and per-subject hypnograms.
 
 ## Highlights
 
-- **Causal or bidirectional temporal context** stitched per subject —
-  context never bridges recordings.
+- **Causal or bidirectional temporal context**: score using past epochs only,
+  or also look into the future (offline scoring).
+- **Context window**: choose how many neighbouring epochs to stack. Useful for
+  transition stages — the input becomes the features for `(t-w … t … t+w)`.
 - **Channel-aware loader**: configurable channel list with per-channel
   fallback (`EEG(sec) → EEG`, `EOG(L) → EOG(R)` ...) before zero-fill.
 - **Four classifiers** swappable via a single config key, each with
@@ -34,26 +36,27 @@ GPU-cluster runs.
 
 ### Requirements
 
-- Python 3.10+ (tested with 3.10 and 3.12)
+- Python 3.10+
 - `numpy`, `scipy`, `pandas`, `scikit-learn`, `xgboost`, `mne`, `matplotlib`
 - `torch` (CUDA recommended for CEBRA training)
-- `cebra` and `umap-learn` (imported lazily — only required if you actually
-  train CEBRA or generate UMAP projections)
+- `cebra` and `umap-learn`
 
 ## Configuration
 
-Every knob lives in [`pipeline/config.txt`](pipeline/config.txt) (flat INI,
-parsed by [`pipeline/config.py`](pipeline/config.py) with
-`ast.literal_eval`). Key settings:
+Every knob lives in [`pipeline/config.txt`](pipeline/config.txt) (parsed by
+[`pipeline/config.py`](pipeline/config.py) with `ast.literal_eval`). Key
+settings:
 
 | key | meaning |
 | --- | --- |
 | `data_dir` | root of the SHHS distribution (`polysomnography/`) |
-| `channels` | comma-separated list, e.g. `EEG, EEG(sec), EOG(L), EOG(R), EMG` |
+| `channels` | channels used, e.g. `channels = EEG, EEG(sec)` |
 | `fallback_channels` | `missing: replacement` pairs applied before zero-fill |
 | `bandpass_l_freq`, `bandpass_h_freq`, `resample_sfreq`, `epoch_seconds` | preprocessing (cache-invalidating) |
-| `use_raw`, `use_features`, `raw_feature_balance` | input streams |
-| `per_subject_zscore` | kill recording-level scale shift |
+| `use_raw` | also feed the raw signal in addition to features (`False` recommended) |
+| `use_features` | feed the engineered features (`True` recommended) |
+| `raw_feature_balance` | when both streams are on, rescale them so the raw block doesn't dominate |
+| `per_subject_zscore` | normalise each feature within each subject independently — kills recording-level scale shift |
 | `context_window`, `bidirectional_context` | temporal context stitched per subject |
 | `test_size`, `val_size` | subject-wise split fractions |
 | `classifier` | one of `knn`, `logreg`, `rf`, `xgb` |
@@ -72,7 +75,7 @@ Cebra_shhs_oom2/
 ├── utils.py                    # seed, logger, INT_TO_STAGE, select_channels
 ├── preprocessing/
 │   ├── preprocessing.py        # load_edf (MNE include= trick), filter, resample, z-score
-│   ├── features.py             # 18 features / channel
+│   ├── features.py             # 32 features / channel
 │   ├── cache.py                # per-subject .npz cache, hashed by config + mtimes
 │   └── dataloader.py           # SHHS EDF + NSRR XML pairing, build_dataset, subject-wise split
 ├── model/
@@ -96,20 +99,6 @@ Cebra_shhs_oom2/
 └── outputs/                    # plots, embeddings.npz, cebra_model.pt, metrics.json
 ```
 
-## Data contract
-
-- Source: NSRR SHHS distribution
-  (`polysomnography/edfs/shhs{1,2}/shhs{1,2}-<id>.edf` and
-  `polysomnography/annotations-events-nsrr/shhs{1,2}/shhs{1,2}-<id>-nsrr.xml`).
-- Only `<ScoredEvent>` blocks with `<EventType>Stages|Stages</EventType>`
-  are read. `<Start>` and `<Duration>` are in seconds and may span multiple
-  30 s epochs.
-- Stage mapping: `0→W, 1→N1, 2→N2, 3→N3, 4→N3 (N4 merged), 5→REM`.
-  Anything else (`Unscored`, `9`, …) is dropped (`-1`).
-- SHHS2 swaps a couple of non-neural channel names (`PR`, `AIRFLOW`),
-  but the EEG / EOG / EMG names match SHHS1, so a single `channels` list
-  covers both visits.
-
 ## Outputs
 
 Generated under `outputs/`:
@@ -130,19 +119,23 @@ config (`EEG`, features-only, `context_window = 2`, bidirectional, XGBoost
 
 | | acc | bal. acc | macro F1 | weighted F1 | κ |
 |---|---:|---:|---:|---:|---:|
-| test | 0.703 | 0.577 | 0.565 | 0.707 | 0.582 |
+| test | 0.82 | 0.8 | 0.74 | 0.83 | 0.75 |
 
-Per-class F1: `W 0.84 · N1 0.13 · N2 0.70 · N3 0.64 · REM 0.52` — N1 is
+Per-class F1: `W 0.92 · N1 0.37 · N2 0.80 · N3 0.75 · REM 0.86` — N1 is
 the usual bottleneck on SHHS.
 
 ## Design notes
 
 - **CEBRA mode**: supervised-discrete on stage labels (`conditional =
-  discrete`), cosine distance. Inputs are flattened `(N, C, T) →
-  (N, C·T)` inside `model/Cebra.py::_flatten` before `.fit`/`.transform`.
-- **Default architecture** is `offset1-model` (simple MLP). In feature
-  mode this is the right choice — features are already a compact
-  representation, a CNN would be overkill.
+  discrete`), cosine distance.
+
+- **32 features per channel** ([`preprocessing/features.py`](preprocessing/features.py)):
+  9 absolute + 9 relative bandpowers (slow/fast delta, delta, theta, alpha,
+  slow/fast spindle, sigma, beta), 3 power ratios (δ/α, θ/α, δ/β), spectral
+  entropy, spectral edge (95 %) and median frequency, plus time-domain std,
+  rms, skewness, kurtosis, zero-crossing rate, Petrosian FD and the two Hjorth
+  parameters.
+
 - **Temporal context** is concatenated along the last axis per subject
   only. Causal mode pads the start (`[t-w, …, t]`); bidirectional pads
   both ends (`[t-w, …, t, …, t+w]`) and breaks causality (offline only).
@@ -152,12 +145,8 @@ the usual bottleneck on SHHS.
 
 ## Known limitations
 
-- Raw flattened EEG → MLP is a weak feature extractor; per-band power
-  features converge faster and generalise better. The defaults reflect
-  that (`use_features = True`, `use_raw = False`).
-- N1 recall is low — the canonical SHHS pain point. Bidirectional
-  temporal context helps somewhat but the underlying class imbalance and
-  scoring noise remain.
-- Subject shift across the ~8 400 SHHS nights is small relative to the
-  subject count, but per-subject z-score is still on by default to kill
-  recording-level drift.
+- Training and inference are fast, but feature extraction is slow, and the
+  per-subject cache needs a lot of storage. Enabling `use_raw = True` on top of
+  that is impractical (the raw blocks blow up the cache).
+
+- For other limitations and possible improvements, see the main [README](../README.md). :)
