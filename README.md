@@ -1,119 +1,191 @@
-# Cebra_EEG
-Sleep-staging pipeline that learns a [CEBRA](https://cebra.ai/) embedding of
-EEG epochs from the [SHHS](https://sleepdata.org/datasets/shhs) dataset and
-classifies the embeddings into the 5-class AASM sleep stages
-(`W`, `N1`, `N2`, `N3`, `REM`).
+# CEBRA sleep staging
 
-End-to-end: raw EDF + NSRR XML annotations → per-subject preprocessing cache
-→ 32 spectral/temporal features per channel → CEBRA (supervised-discrete)
-→ classifier (KNN / LogReg / RandomForest / XGBoost) → metrics, confusion
-matrix, latent-space plots and per-subject hypnograms.
+Sleep staging by learning a [CEBRA](https://cebra.ai/) **contrastive embedding**
+of 30 s polysomnography (PSG/EEG) epochs and then classifying that embedding into
+the 5 AASM sleep stages — **W, N1, N2, N3, REM**.
 
-## Highlights
+It bundles **four sibling experiments**
+built around one shared pipeline. Each lives in its own self-contained package
+with its own detailed README; they differ in the dataset they target and in the
+one idea each is exploring (explainability, per-modality features, inference on
+new recordings, …).
 
-- **Causal or bidirectional temporal context** stitched per subject —
-  context never bridges recordings.
-- **Channel-aware loader**: configurable channel list with per-channel
-  fallback (`EEG(sec) → EEG`, `EOG(L) → EOG(R)` ...) before zero-fill.
-- **Four classifiers** swappable via a single config key, each with
-  optional CV tuning on the held-out val subjects.
-- Reproducibility: `seed_everything` covers Python / NumPy / PyTorch / cuDNN.
+```
+raw EDF + annotations
+        │   preprocessing  (bandpass → resample → z-score)
+        ▼
+   spectral / temporal features per channel   (+ temporal context, causal or bidirectional)
+        │   per-subject .npz cache
+        ▼
+   CEBRA embedding   (supervised-discrete contrastive)
+        │
+        └──► classifier (knn / logreg / rf / xgb) ──► metrics + plots + hypnograms
+```
 
-## Quick start
+## The shared pipeline
+
+All four variants share the same backbone, so this is explained once here and
+the per-folder sections below only cover what is *different*:
+
+- **Config-driven** — every knob lives in `pipeline/config.txt` (flat INI,
+  parsed with `ast.literal_eval`). `data_dir` / `output_dir` / `cache_dir` are
+  resolved relative to the config file, so a config is portable.
+- **CEBRA, supervised-discrete** — the embedder is trained on the stage labels
+  with cosine distance; the default architecture is a simple MLP
+  (`offset1-model`), which is the right choice when the input is already a
+  compact feature vector.
+- **Four swappable classifiers** on top of the embedding — `knn`, `logreg`,
+  `rf`, `xgb` — selected by a single config key, each with optional CV tuning on
+  held-out validation subjects.
+- **Subject-wise splits** (`GroupShuffleSplit`) — train/val/test never share a
+  subject, so reported numbers don't leak across recordings.
+- **Temporal context** — each epoch is stacked with its neighbours
+  (`context_window`), either causal (past-only, online-safe) or bidirectional
+  (past + future, offline only), which helps the transition stages.
+- **Per-subject `.npz` cache** keyed by a hash of every preprocessing parameter,
+  so changing a setting invalidates the cache automatically and interrupted runs
+  resume.
+- **Memory-safe EDF loading** — MNE's `include=` reads only the requested
+  channels (loading the full file would allocate tens of GB).
+- **Reproducibility** — `seed_everything` covers Python / NumPy / PyTorch /
+  cuDNN; `cebra` / `umap` are imported lazily.
+- **SLURM** — each variant ships a `run.sbatch` for GPU-cluster runs.
+
+### Shared layout
+
+Every variant has the same internal structure:
+
+```
+<variant>/
+├── preprocessing/   # EDF loading, filtering, 32-feature extraction, per-subject cache, dataloader
+├── model/           # CEBRA build/train/embed + the four classifiers
+├── metrics/         # metrics, confusion matrix, latent-space & hypnogram plots
+├── pipeline/        # config.txt + config.py, latent_space, classification, run.py (entry point)
+└── run.sbatch       # SLURM job
+```
+
+### Quick start
+
+Run any variant as a module from this directory (the parent of the package):
 
 ```bash
-# from the repo root (parent of Cebra_EEG/)
-python -m Cebra_EEG.pipeline.run
+python -m <variant>.pipeline.run
+# or with an explicit config:
+python -m <variant>.pipeline.run --config <variant>/pipeline/config.txt
 ```
 
-A SLURM submission script is included ([run.sbatch](run.sbatch)) for
-GPU-cluster runs.
+where `<variant>` is one of the four folder names below. Each folder's README
+lists its exact requirements; broadly you need `numpy`, `scipy`, `pandas`,
+`scikit-learn`, `xgboost`, `mne`, `matplotlib`, `torch`, `cebra`, and
+`umap-learn`.
 
-### Requirements
+## The four variants
 
-- Python 3.10+ (tested with 3.10 and 3.12)
-- `numpy`, `scipy`, `pandas`, `scikit-learn`, `xgboost`, `mne`, `matplotlib`
-- `torch` (CUDA recommended for CEBRA training)
-- `cebra` and `umap-learn` (imported lazily — only required if you actually
-  train CEBRA or generate UMAP projections)
+| Folder | Dataset | What's special about it | Extras |
+|---|---|---|---|
+| [`Cebra_shhs_oom2`](Cebra_shhs_oom2/README.md) | SHHS (EDF + NSRR XML) | The baseline; memory-safe loader tuned for the full ~8 400-night SHHS distribution | — |
+| [`Cebra_arthur_data`](Cebra_arthur_data/README.md) | Clinical cohort (EDF + hypnogram `.txt`) | Works on a single EEG channel and more; confidence-thresholded metrics | **Inference** on new unlabelled EDFs; U-Sleep comparison |
+| [`Cebra_explainable`](Cebra_explainable/README.md) | SHHS | **xCEBRA** backend with Jacobian-based **attribution** | Explainability maps + figures, tests |
+| [`Cebra_other_features`](Cebra_other_features/README.md) | SHHS | **Per-modality** features and bandpass (EEG/EOG/EMG each treated differently) | `preprocessing/modalities.py` |
 
-## Configuration
+### Cebra_shhs_oom2 — the SHHS baseline
 
-| key | meaning |
-| --- | --- |
-| `data_dir` | root of the SHHS distribution (`polysomnography/`) |
-| `channels` | comma-separated list, e.g. `EEG, EEG(sec), EOG(L), EOG(R), EMG` |
-| `fallback_channels` | `missing: replacement` pairs applied before zero-fill |
-| `bandpass_l_freq`, `bandpass_h_freq`, `resample_sfreq`, `epoch_seconds` | preprocessing (cache-invalidating) |
-| `use_raw`, `use_features`, `raw_feature_balance` | input streams |
-| `per_subject_zscore` | kill recording-level scale shift |
-| `context_window`, `bidirectional_context` | temporal context stitched per subject |
-| `test_size`, `val_size` | subject-wise split fractions |
-| `classifier` | one of `knn`, `logreg`, `rf`, `xgb` |
-| `[cebra]` | architecture / batch / lr / output dim / iterations / distance / temperature |
-| `[knn]` / `[logreg]` / `[rf]` / `[xgb]` | per-classifier hyperparameters and CV tuning grid |
+The reference pipeline, run end-to-end on the [SHHS](https://sleepdata.org/datasets/shhs)
+dataset (raw EDF + NSRR XML hypnograms). It is the version that has been pushed
+hardest for accuracy and contains the memory-safe loading work needed to handle
+SHHS at scale. This is the **best-performing** model so far (see *Results*).
+→ [Cebra_shhs_oom2/README.md](Cebra_shhs_oom2/README.md)
 
-`n_jobs = auto` honours `$SLURM_CPUS_PER_TASK` and otherwise falls back to
-`-1` (all cores). `data_dir`, `output_dir`, `cache_dir` are resolved
-relative to `config.txt` when they aren't absolute, so the config is
-portable.
+### Cebra_arthur_data — cohort data + inference
 
-## Repository layout
+Adapts the pipeline to a clinical **cohort**. Two things set it apart:
 
-```
-Cebra_EEG/
-├── utils.py                    # seed, logger, INT_TO_STAGE, select_channels
-├── preprocessing/
-│   ├── preprocessing.py        # load_edf (MNE include= trick), filter, resample, z-score
-│   ├── features.py             # 32 features / channel
-│   ├── cache.py                # per-subject .npz cache, hashed by config + mtimes
-│   └── dataloader.py           # SHHS EDF + NSRR XML pairing, build_dataset, subject-wise split
-├── model/
-│   ├── Cebra.py                # build / train / embed / save / load
-│   ├── knn.py                  # cosine KNN + k tuning
-│   ├── logistic_regression.py  # multinomial LBFGS + C tuning
-│   ├── random_forest.py        # balanced RF + depth tuning
-│   └── Xg_boost.py             # XGBoost + sample-weight balancing
-├── metrics/
-│   ├── metrics.py              # accuracy, balanced, macro/weighted F1, kappa, CM, per-class
-│   ├── visualisation.py        # 3D PCA/UMAP, confusion matrix, latent-vs-time
-│   └── hypnogram.py            # per-subject probability + hypnogram plots
-├── pipeline/
-│   ├── config.py               # load_config(path) -> dict
-│   ├── config.txt              # default knobs
-│   ├── latent_space.py         # data → split → CEBRA → embeddings → plots
-│   ├── classification.py       # classifier → metrics → save report + CM
-│   └── run.py                  # orchestrator + --config CLI
-├── run.sbatch                  # SLURM job (GPU)
-├── cache/                      # per-subject preprocessing cache (gitignored)
-└── outputs/                    # plots, embeddings.npz, cebra_model.pt, metrics.json
-```
+- It can run on a **single EEG channel**, which is what makes it usable on
+  recordings with a minimal montage.
+- It adds an **`inference/` entry point**: take the saved two-stage model
+  (CEBRA + classifier) and score brand-new, **unlabelled** EDFs, producing
+  hypnograms, per-epoch CSVs and probability plots — with a confidence threshold
+  so only the epochs the model is sure about are scored. It can also compare its
+  output against a U-Sleep hypnogram.
 
-## Outputs
+→ [Cebra_arthur_data/README.md](Cebra_arthur_data/README.md)
 
-Generated under `outputs/`:
+### Cebra_explainable — xCEBRA attribution
 
-- `cebra_model.pt` — trained CEBRA model (load with `load_cebra`).
-- `embeddings.npz` — `emb_{train,test}`, `y_{train,test}`, `sids_{train,test}`.
-- `embedding_{train,test}_3d.png` — latent space coloured by stage.
-- `embedding_{train,test}_1d_time.png` — latent vs. time-within-recording.
-- `confusion_matrix.png` — normalised CM (test set).
-- `metrics.json` — accuracy, balanced accuracy, macro/weighted F1,
-  Cohen's κ, per-class precision/recall/F1, full sklearn report, CM.
+Same SHHS task, but swaps CEBRA for **xCEBRA**, whose Jacobian-regularised
+encoder admits *attribution maps with identifiability guarantees*. On top of the
+usual metrics it produces explainability figures showing **which features and
+which temporal lags drive each stage**, aggregated per stage, per latent neuron,
+per channel and per lag (the example figures in `Cebra_explainable/` are outputs
+from a previous run).
 
-Example metrics on SHHS with the default
-config (`EEG, EEG(sec)`, features-only, `context_window = 2`, bidirectional = False, logreg):
+**What still needs doing here**: write up an interpretation of
+the Jacobian analyses, and use them to rank features — sum each feature's
+attribution, keep the "best" ones, retrain with only those, repeat to converge
+on a minimal high-value feature set (and try the same with the *worst* features
+to see whether it makes a difference).
 
-| | acc | bal. acc | macro F1 | weighted F1 | κ |
-|---|---:|---:|---:|---:|---:|
-| test | 0.78 | 0.75 | 0.7 | 0.8 | 0.7 |
+→ [Cebra_explainable/README.md](Cebra_explainable/README.md)
 
-Per-class F1: `W 0.90 · N1 0.30 · N2 0.77 · N3 0.73 · REM 0.77` — N1 is
-the usual bottleneck on SHHS.
+### Cebra_other_features — per-modality features
 
-## Design notes
+Same SHHS dataset and task as the baseline; the new idea is per-modality
+processing.
 
-- **Temporal context** is concatenated along the last axis per subject
-  only. Causal mode pads the start (`[t-w, …, t]`); bidirectional pads
-  both ends (`[t-w, …, t, …, t+w]`) and breaks causality (offline only).
+Instead of treating every channel as EEG, this variant assigns each channel a
+**modality** (EEG / EOG / EMG) and gives each its own **bandpass** and its own
+**feature set**: a shared 32-feature broadband base for every channel, plus
+modality-specific extras — EOG gets 7 (39 total), EMG gets 10 (42 total) to
+capture the 30–60 Hz muscle tone the EEG bands miss. The per-modality logic lives
+in `preprocessing/modalities.py`.
 
+→ [Cebra_other_features/README.md](Cebra_other_features/README.md)
+
+## Results
+
+The strongest results so far:
+
+- **`Cebra_shhs_oom2`** — ~**0.82** accuracy on SHHS.
+- **`Cebra_arthur_data`** — ~**0.7** accuracy on a **single channel**.
+
+For reproducible, fully-specified numbers (per-class F1, balanced accuracy,
+Cohen's κ on a fixed 20-subject SHHS slice), see the *Outputs* section of each
+sub-README. Across every variant, **N1 recall is the bottleneck** — the usual
+sleep-staging pain point driven by class imbalance and inter-scorer noise.
+
+## Roadmap / improvement tracks
+
+Things to carry across all variants, with why each matters:
+
+- [ ] **Confidence intervals + metrics everywhere.** Only `Cebra_arthur_data`
+  currently reports a confidence-thresholded metric (accuracy on the epochs the
+  model is sure about, with coverage). Generalise that to every variant and add
+  **confidence intervals** to the headline metrics so runs
+  can be compared honestly.
+- [ ] **Bypass feature extraction.** Hand-crafted feature extraction is the slow,
+  storage-heavy part of the pipeline (see *Known problems*). Explore feeding the
+  **raw epoched signal** (`use_raw`) or a **learned feature extractor** (a CNN
+  embedder) so the expensive feature stage can be skipped or replaced. Another
+  option is to tokenise the signal (e.g. [NeuroRVQ](https://neurorvq.github.io/)).
+- [ ] **Latent-space cluster stability.** Compute a per-stage mean and variance
+  on the embeddings (mean resultant length / circular variance, since CEBRA is
+  cosine) to quantify how tight and how separable each stage cluster is.
+- [ ] **Finetune parameters.** Wider hyperparameter search over both the CEBRA
+  encoder (architecture, output dim, temperature, iterations) and the classifier.
+- [ ] **Merge per-modality features into the other variants.** Fold the
+  `Cebra_other_features` per-modality feature/bandpass idea into the SHHS baseline
+  and the explainable/inference variants.
+- [ ] **Add explainability everywhere.** Bring the `Cebra_explainable` xCEBRA
+  attribution path into the other variants.
+- [ ] **Add inference everywhere.** Bring the `Cebra_arthur_data` saved-model
+  scoring path (score new unlabelled EDFs → hypnograms) into the other variants.
+
+## Known problems
+
+- **Storage + time.** Feature extraction is slow and the preprocessed dataset is
+  large. The per-subject `.npz` cache mitigates this (each subject is computed
+  once, runs resume after interruption), but the first pass over a large cohort
+  is still expensive — which is the main motivation for the *bypass feature
+  extraction* track above.
+- **N1 recall.** The lowest per-class score in every variant; bidirectional
+  temporal context helps somewhat but class imbalance and scoring noise remain.
